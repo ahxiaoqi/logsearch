@@ -19,6 +19,7 @@ use axum::{
     },
     routing::{get, post},
 };
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::{convert::Infallible, path::PathBuf, sync::Arc, time::Instant};
 use tokio::sync::mpsc;
@@ -107,6 +108,34 @@ struct TailEvent {
     lines: Vec<TailLine>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TailSnapshotQuery {
+    file_id: String,
+    #[serde(default = "default_snapshot_lines")]
+    lines: usize,
+    #[serde(default)]
+    grep: Option<String>,
+    #[serde(default)]
+    exclude: Option<String>,
+    #[serde(default)]
+    regex: bool,
+    #[serde(default = "default_true")]
+    case_insensitive: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TailSnapshotResponse {
+    file_id: String,
+    path: String,
+    offset: u64,
+    next_line_no: u64,
+    total_lines: usize,
+    matched_lines: usize,
+    lines: Vec<TailLine>,
+}
+
 pub fn router(state: AppState, static_dir: PathBuf) -> Router {
     let index_html = static_dir.join("index.html");
     let auth = state
@@ -122,6 +151,13 @@ pub fn router(state: AppState, static_dir: PathBuf) -> Router {
         .route("/api/search", post(search))
         .route("/api/around", post(around))
         .route("/api/tail", get(tail))
+        .route("/api/tail/snapshot", get(tail_snapshot))
+        .route(
+            "/mcp",
+            post(crate::mcp::handle_mcp_post)
+                .get(crate::mcp::handle_mcp_get)
+                .delete(crate::mcp::handle_mcp_delete),
+        )
         .fallback_service(ServeDir::new(&static_dir).fallback(ServeFile::new(index_html)))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http());
@@ -305,6 +341,74 @@ async fn tail(
     Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
 }
 
+async fn tail_snapshot(
+    State(state): State<AppState>,
+    Query(query): Query<TailSnapshotQuery>,
+) -> Result<Json<TailSnapshotResponse>, ApiError> {
+    let grep = query
+        .grep
+        .as_deref()
+        .filter(|pattern| !pattern.is_empty())
+        .map(|pattern| compile_tail_filter(pattern, query.regex, query.case_insensitive))
+        .transpose()
+        .map_err(ApiError::bad_request)?;
+    let exclude = query
+        .exclude
+        .as_deref()
+        .filter(|pattern| !pattern.is_empty())
+        .map(|pattern| compile_tail_filter(pattern, query.regex, query.case_insensitive))
+        .transpose()
+        .map_err(ApiError::bad_request)?;
+
+    let path = resolve_tail_path(&state.config, &query.file_id).map_err(ApiError::from_tail)?;
+    let lines = query.lines;
+    let payload = tokio::task::spawn_blocking(move || initial_tail_snapshot(&path, lines))
+        .await
+        .map_err(ApiError::from)?
+        .map_err(ApiError::from)?;
+
+    let total_lines = payload.lines.len();
+    let lines: Vec<TailLine> = payload
+        .lines
+        .into_iter()
+        .filter(|line| {
+            grep.as_ref()
+                .is_none_or(|pattern| pattern.is_match(&line.content))
+        })
+        .filter(|line| {
+            exclude
+                .as_ref()
+                .is_none_or(|pattern| !pattern.is_match(&line.content))
+        })
+        .collect();
+    let matched_lines = lines.len();
+
+    Ok(Json(TailSnapshotResponse {
+        file_id: query.file_id,
+        path: payload.path.to_string_lossy().to_string(),
+        offset: payload.offset,
+        next_line_no: payload.next_line_no,
+        total_lines,
+        matched_lines,
+        lines,
+    }))
+}
+
+pub(crate) fn compile_tail_filter(
+    pattern: &str,
+    regex: bool,
+    case_insensitive: bool,
+) -> anyhow::Result<Regex> {
+    let source = if regex {
+        pattern.to_string()
+    } else {
+        regex::escape(pattern)
+    };
+    Ok(RegexBuilder::new(&source)
+        .case_insensitive(case_insensitive)
+        .build()?)
+}
+
 fn file_source_response(file: &crate::watcher::DiscoveredFile) -> FileSourceResponse {
     let directory_id = match &file.source {
         DiscoveredFileSource::Directory { directory_id } => Some(directory_id.clone()),
@@ -351,7 +455,7 @@ async fn search(
     }))
 }
 
-fn refresh_index_metadata(state: &AppState) -> anyhow::Result<()> {
+pub(crate) fn refresh_index_metadata(state: &AppState) -> anyhow::Result<()> {
     for file in discover_files(&state.config)
         .into_iter()
         .filter(|file| file.exists)
@@ -427,6 +531,14 @@ impl IntoResponse for ApiError {
 
 pub(crate) fn default_tail_lines() -> usize {
     10
+}
+
+fn default_snapshot_lines() -> usize {
+    200
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[cfg(test)]
@@ -506,6 +618,210 @@ mod tests {
             response.headers().get(header::WWW_AUTHENTICATE).unwrap(),
             "Basic realm=\"Log Search\""
         );
+    }
+
+    #[tokio::test]
+    async fn tail_snapshot_returns_last_lines_with_metadata() {
+        let (app, _dir) = test_router_with_log_content("one\ntwo\nthree\n");
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/tail/snapshot?fileId=app&lines=2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_json(response).await;
+        assert_eq!(body["fileId"], "app");
+        assert_eq!(body["offset"], 14);
+        assert_eq!(body["nextLineNo"], 4);
+        assert_eq!(body["totalLines"], 2);
+        assert_eq!(body["matchedLines"], 2);
+        let lines = body["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["lineNo"], 2);
+        assert_eq!(lines[0]["content"], "two");
+        assert_eq!(lines[1]["lineNo"], 3);
+        assert_eq!(lines[1]["content"], "three");
+    }
+
+    #[tokio::test]
+    async fn tail_snapshot_filters_with_grep_and_exclude() {
+        let (app, _dir) = test_router_with_log_content(
+            "alpha ok\nbeta heartbeat\nALPHA error\ngamma\nbeta heartbeat\n",
+        );
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/tail/snapshot?fileId=app&grep=alpha")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_json(response).await;
+        assert_eq!(body["totalLines"], 5);
+        assert_eq!(body["matchedLines"], 2);
+        let lines = body["lines"].as_array().unwrap();
+        assert_eq!(lines[0]["content"], "alpha ok");
+        assert_eq!(lines[1]["content"], "ALPHA error");
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/tail/snapshot?fileId=app&grep=alpha&exclude=error")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_json(response).await;
+        assert_eq!(body["matchedLines"], 1);
+        assert_eq!(body["lines"][0]["content"], "alpha ok");
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/tail/snapshot?fileId=app&grep=HEARTBEAT&caseInsensitive=false")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_json(response).await;
+        assert_eq!(body["matchedLines"], 0);
+    }
+
+    #[tokio::test]
+    async fn tail_snapshot_supports_regex_grep() {
+        let (app, _dir) =
+            test_router_with_log_content("alpha ok\nbeta heartbeat\nALPHA error\n");
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/tail/snapshot?fileId=app&grep=%5Ealpha&regex=true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_json(response).await;
+        assert_eq!(body["matchedLines"], 2);
+    }
+
+    #[tokio::test]
+    async fn tail_snapshot_rejects_invalid_regex_patterns() {
+        let (app, _dir) = test_router_with_log_content("alpha ok\n");
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/tail/snapshot?fileId=app&grep=(&regex=true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/tail/snapshot?fileId=app&exclude=%5B&regex=true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn mcp_endpoint_enforces_basic_auth_when_enabled() {
+        let (app, _dir) = test_router_with_auth("admin", "secret");
+        let payload = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+        })
+        .to_string();
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.headers().get(header::WWW_AUTHENTICATE).unwrap(),
+            "Basic realm=\"Log Search\""
+        );
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Basic YWRtaW46c2VjcmV0")
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_json(response).await;
+        assert_eq!(body["result"]["protocolVersion"], "2025-03-26");
+    }
+
+    fn test_router_with_log_content(content: &str) -> (Router, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let index_dir = dir.path().join("index");
+        let static_dir = dir.path().join("static");
+        std::fs::create_dir(&static_dir).unwrap();
+        std::fs::write(static_dir.join("index.html"), "<!doctype html>").unwrap();
+        let log_path = dir.path().join("app.log");
+        std::fs::write(&log_path, content).unwrap();
+        let config = Arc::new(AppConfig {
+            server: ServerConfig::default(),
+            index: IndexConfig { dir: index_dir },
+            files: vec![LogFileConfig {
+                id: "app".to_string(),
+                path: log_path,
+            }],
+            directories: Vec::new(),
+        });
+        let index = Arc::new(LogSearchIndex::open_or_create(&config.index.dir).unwrap());
+        (router(AppState { config, index }, static_dir), dir)
+    }
+
+    async fn to_json(response: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
     }
 
     fn test_router_with_auth(username: &str, password: &str) -> (Router, tempfile::TempDir) {

@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MAX_INITIAL_LINES: usize = 1_000;
+const MAX_INITIAL_LINES: usize = 2_000;
 const MAX_TAIL_BATCH_LINES: usize = 500;
 const MAX_TAIL_BATCH_BYTES: usize = 1024 * 1024;
 
@@ -180,6 +180,23 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn initial_tail_snapshot_captures_up_to_two_thousand_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("app.log");
+        let content = (1..=2_100)
+            .map(|line| format!("line {line}\n"))
+            .collect::<String>();
+        std::fs::write(&log_path, content).unwrap();
+
+        let snapshot = initial_tail_snapshot(&log_path, 5_000).unwrap();
+
+        assert_eq!(snapshot.lines.len(), 2_000);
+        assert_eq!(snapshot.lines.first().unwrap().line_no, 101);
+        assert_eq!(snapshot.lines.last().unwrap().line_no, 2_100);
+        assert_eq!(snapshot.next_line_no, 2_101);
     }
 
     #[test]

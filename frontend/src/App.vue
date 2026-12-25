@@ -1,10 +1,15 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import './App.css'
+import { copyText } from './clipboard'
 import Icon from './components/Icon.vue'
+import JsonInspectorModal from './components/JsonInspectorModal.vue'
+import LogLineContent from './components/LogLineContent.vue'
 import PreviewPane from './components/PreviewPane.vue'
+import SingleNodeView from './components/SingleNodeView.vue'
 import { authenticationChallengeUrl, isAuthenticationChallenge } from './domain/auth'
-import { buildHighlightRegex, highlightedParts, queryTokens } from './domain/highlight'
+import { buildHighlightRegex, queryTokens } from './domain/highlight'
+import { detectLogLevel, extractJsonSnippet, type JsonSnippet, type LogLevel } from './domain/logFormat'
 import { getStoredTheme, THEME_STORAGE_KEY, toggleTheme, type ThemeMode } from './domain/theme'
 import {
   fallbackContext,
@@ -30,6 +35,16 @@ import {
 } from './domain/logs'
 import { isOverlaySelfClick, shouldOpenResultFromClick } from './resultInteraction'
 
+type ViewMode = 'single' | 'multi'
+type JsonPayload = { title: string; raw: string; formatted: string }
+type DisplayHit = {
+  hit: SearchHit
+  key: string
+  level: LogLevel | null
+  json: JsonSnippet | null
+  contextLines: ContextLine[]
+}
+
 const API_BASE = import.meta.env.VITE_API_BASE ?? ''
 const CONTEXT_OPTIONS = [0, 2, 5, 10, 20]
 const INITIAL_EXPAND_LINES = 50
@@ -37,11 +52,28 @@ const SEARCH_PAGE_SIZE = 20
 const COLLAPSIBLE_RESULT_LENGTH = 180
 const TAIL_LINE_OPTIONS = [10, 50, 100, 200, 500, 1000]
 const MAX_TAIL_LINES = 2000
+const VIEW_MODE_STORAGE_KEY = 'logsearch:view-mode'
 
 type PointerPoint = {
   x: number
   y: number
 }
+
+function isViewMode(value: string | null): value is ViewMode {
+  return value === 'single' || value === 'multi'
+}
+
+function readStoredViewMode(): ViewMode | null {
+  try {
+    const value = window.localStorage.getItem(VIEW_MODE_STORAGE_KEY)
+    return isViewMode(value) ? value : null
+  } catch {
+    return null
+  }
+}
+
+const storedViewMode = readStoredViewMode()
+const viewMode = ref<ViewMode>(storedViewMode ?? 'multi')
 
 const query = ref('')
 const theme = ref<ThemeMode>('light')
@@ -51,6 +83,7 @@ const wholeWord = ref(false)
 const contextRows = ref(2)
 const results = ref<SearchResponse | null>(null)
 const selected = ref<number | null>(null)
+const standaloneHit = ref<SearchHit | null>(null)
 const loading = ref(false)
 const loadingMore = ref(false)
 const aroundLoading = ref(false)
@@ -78,22 +111,28 @@ const tailPaused = ref(false)
 const tailAutoScroll = ref(true)
 const tailMaximized = ref(false)
 const tailError = ref<string | null>(null)
+const jsonPayload = ref<JsonPayload | null>(null)
+const mcpOpen = ref(false)
+const mcpCopied = ref<'url' | 'config' | null>(null)
 const appReady = ref(false)
 const authPending = ref(false)
 const authMessage = ref('正在验证访问权限')
 let authChallengeCount = 0
+let mcpCopiedTimer: number | null = null
 
 const resultsRef = ref<HTMLElement | null>(null)
 const filePickerRef = ref<HTMLDivElement | null>(null)
 const filePickerInputRef = ref<HTMLInputElement | null>(null)
 const tailViewportRef = ref<HTMLDivElement | null>(null)
+const mcpRef = ref<HTMLElement | null>(null)
 let tailEventSource: EventSource | null = null
 let tailOffsetValue: number | null = null
 let tailNextLineNoValue: number | null = null
 let activeTailInitialLines = 10
 let resultPointerDown: PointerPoint | null = null
 
-const selectedHit = computed(() => selected.value === null ? null : results.value?.hits[selected.value] ?? null)
+const resultHit = computed(() => selected.value === null ? null : results.value?.hits[selected.value] ?? null)
+const selectedHit = computed(() => standaloneHit.value ?? resultHit.value)
 const highlightRegex = computed(() => buildHighlightRegex(query.value, regex.value, caseInsensitive.value, wholeWord.value))
 const previewLines = computed(() => {
   if (previewMode.value === 'around' && around.value) return around.value.lines
@@ -121,17 +160,52 @@ const visibleFileSourceCount = computed(() => filteredFileSources.value.length)
 const hotFileCount = computed(() => fileSources.value.filter((file) => file.kind === 'hot').length)
 const compressedFileCount = computed(() => fileSources.value.filter((file) => isCompressedKind(file.kind)).length)
 const activeDirectoryCount = computed(() => configuredDirectories.value.filter((directory) => directory.exists).length)
+const mcpUrl = computed(() => `${window.location.origin}/mcp`)
+const mcpConfig = computed(() => JSON.stringify({
+  mcpServers: {
+    logsearch: {
+      type: 'http',
+      url: mcpUrl.value,
+    },
+  },
+}, null, 2))
+
+const resultJsonCache = new Map<string, JsonSnippet | null>()
+
+function resultJsonSnippet(content: string): JsonSnippet | null {
+  if (resultJsonCache.has(content)) return resultJsonCache.get(content) ?? null
+  const snippet = extractJsonSnippet(content)
+  if (resultJsonCache.size >= 2000) resultJsonCache.clear()
+  resultJsonCache.set(content, snippet)
+  return snippet
+}
+
+function resultContextLines(hit: SearchHit): ContextLine[] {
+  const lines = hit.context?.length ? hit.context : fallbackContext(hit)
+  return lines.filter((line) => line.lineNo !== hit.lineNo)
+}
+
+const displayHits = computed<DisplayHit[]>(() => (results.value?.hits ?? []).map((hit) => ({
+  hit,
+  key: resultKey(hit),
+  level: detectLogLevel(hit.content),
+  json: resultJsonSnippet(hit.content),
+  contextLines: resultContextLines(hit),
+})))
 
 onMounted(() => {
   const storedTheme = getStoredTheme(window.localStorage)
   if (storedTheme) theme.value = storedTheme
   void loadStatus()
-  document.addEventListener('mousedown', closeFilePickerOnOutsideClick)
+  document.addEventListener('mousedown', closeFloatingOnOutsideClick)
+  document.addEventListener('keydown', closeMcpOnEscape)
 })
 
 onBeforeUnmount(() => {
   tailEventSource?.close()
-  document.removeEventListener('mousedown', closeFilePickerOnOutsideClick)
+  document.removeEventListener('mousedown', closeFloatingOnOutsideClick)
+  document.removeEventListener('keydown', closeMcpOnEscape)
+  if (mcpCopiedTimer !== null) window.clearTimeout(mcpCopiedTimer)
 })
 
 watch(filePickerOpen, async (open) => {
@@ -146,6 +220,18 @@ watch([tailFile, tailPaused], () => {
 
 watch(theme, (value) => {
   window.localStorage.setItem(THEME_STORAGE_KEY, value)
+})
+
+watch(viewMode, (mode) => {
+  try {
+    window.localStorage.setItem(VIEW_MODE_STORAGE_KEY, mode)
+  } catch {
+    // Ignore storage failures.
+  }
+  closePreview()
+  closeTail()
+  mcpOpen.value = false
+  jsonPayload.value = null
 })
 
 watch([tailLines, tailAutoScroll, tailPaused], async () => {
@@ -172,6 +258,9 @@ async function loadStatus() {
     configuredDirectories.value = payload.configuredDirectories ?? []
     discoveredFiles.value = payload.discoveredFiles ?? []
     discoveredFilesTruncated.value = Boolean(payload.discoveredFilesTruncated)
+    if (!storedViewMode) {
+      viewMode.value = fileSources.value.some((file) => file.kind === 'hot') ? 'single' : 'multi'
+    }
     appReady.value = true
     authPending.value = false
   } catch {
@@ -223,11 +312,47 @@ function connectTail() {
   })
 }
 
-function closeFilePickerOnOutsideClick(event: MouseEvent) {
-  if (!filePickerOpen.value) return
-  if (!filePickerRef.value?.contains(event.target as Node)) {
+function closeFloatingOnOutsideClick(event: MouseEvent) {
+  if (filePickerOpen.value && !filePickerRef.value?.contains(event.target as Node)) {
     filePickerOpen.value = false
   }
+  if (mcpOpen.value && !mcpRef.value?.contains(event.target as Node)) {
+    mcpOpen.value = false
+  }
+}
+
+function closeMcpOnEscape(event: KeyboardEvent) {
+  if (event.key === 'Escape' && mcpOpen.value) {
+    mcpOpen.value = false
+  }
+}
+
+function toggleMcp() {
+  mcpOpen.value = !mcpOpen.value
+}
+
+async function copyMcp(kind: 'url' | 'config') {
+  const ok = await copyText(kind === 'url' ? mcpUrl.value : mcpConfig.value)
+  if (!ok) return
+  mcpCopied.value = kind
+  if (mcpCopiedTimer !== null) window.clearTimeout(mcpCopiedTimer)
+  mcpCopiedTimer = window.setTimeout(() => {
+    mcpCopied.value = null
+    mcpCopiedTimer = null
+  }, 1600)
+}
+
+function openJsonInspector(payload: JsonPayload) {
+  jsonPayload.value = payload
+}
+
+function openResultJson(row: DisplayHit) {
+  if (!row.json) return
+  openJsonInspector({
+    title: `${row.hit.fileId} · 第 ${row.hit.lineNo} 行`,
+    raw: row.json.raw,
+    formatted: row.json.formatted,
+  })
 }
 
 function selectFileScope(fileId: string) {
@@ -271,6 +396,7 @@ function closeTail() {
 }
 
 async function fetchSearchPage(cursor: string | null) {
+  const context = contextRows.value > 0 ? contextRows.value : 0
   const response = await fetch(`${API_BASE}/api/search`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -282,8 +408,8 @@ async function fetchSearchPage(cursor: string | null) {
       limit: SEARCH_PAGE_SIZE,
       cursor,
       fileIds: selectedFileIds.value,
-      contextBefore: 0,
-      contextAfter: 0,
+      contextBefore: context,
+      contextAfter: context,
     }),
   })
 
@@ -301,6 +427,7 @@ async function runSearch() {
     const payload = await fetchSearchPage(null)
     results.value = payload
     selected.value = null
+    standaloneHit.value = null
     previewMode.value = 'search'
     around.value = null
     expandedResultKeys.value = new Set()
@@ -404,6 +531,15 @@ async function loadAroundForHit(
   }
 }
 
+function openSingleAround(hit: SearchHit) {
+  standaloneHit.value = hit
+  selected.value = null
+  previewMaximized.value = false
+  resetPreviewState()
+  const windowSize = Math.max(contextRows.value, INITIAL_EXPAND_LINES)
+  void loadAroundForHit(hit, windowSize, windowSize, 'both')
+}
+
 async function scrollResults(direction: 'previous' | 'next') {
   const viewport = resultsRef.value
   if (!viewport) return
@@ -431,6 +567,7 @@ function resetPreviewState() {
 
 function selectHit(index: number) {
   const hit = results.value?.hits[index]
+  standaloneHit.value = null
   selected.value = index
   previewMaximized.value = false
   resetPreviewState()
@@ -462,6 +599,7 @@ function hasSelectedText() {
 
 function closePreview() {
   selected.value = null
+  standaloneHit.value = null
   previewMaximized.value = false
   resetPreviewState()
 }
@@ -501,10 +639,6 @@ function rememberResultPointer(event: PointerEvent) {
   resultPointerDown = { x: event.clientX, y: event.clientY }
 }
 
-function lineParts(line: ContextLine | TailLine | SearchHit) {
-  return highlightedParts(line.content, highlightRegex.value)
-}
-
 function sourceLabel(file: FileSource) {
   return file.source === 'directory' ? file.directoryId : '文件'
 }
@@ -515,7 +649,7 @@ function switchTheme() {
 </script>
 
 <template>
-  <main class="shell" :data-theme="theme">
+  <main class="shell" :class="{ singleMode: viewMode === 'single' }" :data-theme="theme">
     <section v-if="!appReady" class="authGate" aria-live="polite">
       <div class="authGatePanel">
         <div class="brandMark">LOG</div>
@@ -524,22 +658,112 @@ function switchTheme() {
       </div>
     </section>
 
-    <section v-else class="workspace">
-      <div class="topBar">
-        <header class="appHeader">
-          <div class="appIdentity">
-            <div class="brandMark">LOG</div>
-            <div>
-              <h1>日志检索</h1>
-              <p>索引日志搜索</p>
+    <section v-else class="workspace" :class="{ singleWorkspace: viewMode === 'single' }">
+      <header class="appHeader">
+        <div class="appIdentity">
+          <div class="brandMark">LOG</div>
+          <div class="appTitle">
+            <h1>日志检索</h1>
+            <p>索引日志搜索</p>
+          </div>
+        </div>
+
+        <div class="modeSwitch" role="tablist" aria-label="视图模式">
+          <span
+            class="modeSwitchIndicator"
+            :style="{ transform: viewMode === 'single' ? 'translateX(0)' : 'translateX(100%)' }"
+            aria-hidden="true"
+          />
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="viewMode === 'single'"
+            :class="{ active: viewMode === 'single' }"
+            @click="viewMode = 'single'"
+          >
+            <span class="modeGlyph" aria-hidden="true">›_</span>
+            <span>单节点终端</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="viewMode === 'multi'"
+            :class="{ active: viewMode === 'multi' }"
+            @click="viewMode = 'multi'"
+          >
+            <span class="modeGlyph" aria-hidden="true">⌕</span>
+            <span>多节点检索</span>
+          </button>
+        </div>
+
+        <div class="headerActions">
+          <div ref="mcpRef" class="mcpWrap">
+            <button
+              type="button"
+              class="mcpButton"
+              :class="{ open: mcpOpen }"
+              aria-haspopup="dialog"
+              :aria-expanded="mcpOpen"
+              title="MCP 接入"
+              @click="toggleMcp"
+            >
+              MCP
+            </button>
+            <div v-if="mcpOpen" class="mcpPopover" role="dialog" aria-label="MCP 接入信息">
+              <div class="mcpPopoverHeader">
+                <div class="mcpPopoverTitle">
+                  <strong>MCP 接入</strong>
+                  <span>Streamable HTTP</span>
+                </div>
+                <button type="button" class="mcpClose" aria-label="关闭 MCP 面板" @click="mcpOpen = false">×</button>
+              </div>
+              <div class="mcpSection">
+                <span class="mcpLabel">Streamable HTTP MCP URL</span>
+                <div class="mcpUrlRow">
+                  <code class="mcpUrl" :title="mcpUrl">{{ mcpUrl }}</code>
+                  <button
+                    type="button"
+                    class="mcpCopyButton"
+                    :class="{ copied: mcpCopied === 'url' }"
+                    @click="copyMcp('url')"
+                  >
+                    {{ mcpCopied === 'url' ? '已复制' : '复制地址' }}
+                  </button>
+                </div>
+              </div>
+              <div class="mcpSection">
+                <div class="mcpLabelRow">
+                  <span class="mcpLabel">MCP 客户端配置</span>
+                  <button
+                    type="button"
+                    class="mcpCopyButton"
+                    :class="{ copied: mcpCopied === 'config' }"
+                    @click="copyMcp('config')"
+                  >
+                    {{ mcpCopied === 'config' ? '已复制' : '复制配置' }}
+                  </button>
+                </div>
+                <pre class="mcpConfig"><code>{{ mcpConfig }}</code></pre>
+              </div>
             </div>
           </div>
           <button class="themeToggle" type="button" :aria-label="theme === 'light' ? '切换到暗色模式' : '切换到浅色模式'" @click="switchTheme">
             <Icon class="themeToggleIcon" :name="theme === 'light' ? 'moon' : 'sun'" />
             <span>{{ theme === 'light' ? '暗色模式' : '浅色模式' }}</span>
           </button>
-        </header>
+        </div>
+      </header>
 
+      <SingleNodeView
+        v-if="viewMode === 'single'"
+        :api-base="API_BASE"
+        :file-sources="fileSources"
+        :theme="theme"
+        @open-around="openSingleAround"
+        @open-json="openJsonInspector"
+      />
+
+      <template v-else>
         <form class="searchBar" @submit.prevent="runSearch">
           <div class="searchInputWrap">
             <span class="prompt">$</span>
@@ -563,201 +787,222 @@ function switchTheme() {
             {{ loading ? '检索中' : '检索' }}
           </button>
         </form>
-      </div>
 
-      <div class="controls" aria-label="检索选项">
-        <label>
-          <input v-model="caseInsensitive" type="checkbox">
-          忽略大小写
-        </label>
-        <label>
-          <input v-model="wholeWord" type="checkbox">
-          全词匹配
-        </label>
-        <label>
-          <input v-model="regex" type="checkbox">
-          正则
-        </label>
-        <label class="selectControl">
-          上下文
-          <select v-model.number="contextRows">
-            <option v-for="value in CONTEXT_OPTIONS" :key="value" :value="value">
-              {{ value }}
-            </option>
-          </select>
-        </label>
-        <div v-if="fileSources.length" ref="filePickerRef" class="filePickerField">
-          <span class="filePickerLabel">文件</span>
-          <div class="filePickerControl">
-            <button
-              type="button"
-              class="filePickerTrigger"
-              :class="{ open: filePickerOpen }"
-              aria-haspopup="listbox"
-              :aria-expanded="filePickerOpen"
-              @click="filePickerOpen = !filePickerOpen; filePickerSearch = ''"
-            >
-              <span class="filePickerTriggerText" :title="selectedFileScopeTitle">
-                {{ selectedFileScopeLabel }}
-              </span>
-              <span class="filePickerChevron" aria-hidden="true">⌄</span>
-            </button>
-            <div v-if="filePickerOpen" class="filePickerMenu">
-              <input
-                ref="filePickerInputRef"
-                v-model="filePickerSearch"
-                class="filePickerSearch"
-                placeholder="搜索文件 ID、路径、类型..."
-                @keydown.escape="filePickerOpen = false"
+        <div class="controls" aria-label="检索选项">
+          <label>
+            <input v-model="caseInsensitive" type="checkbox">
+            忽略大小写
+          </label>
+          <label>
+            <input v-model="wholeWord" type="checkbox">
+            全词匹配
+          </label>
+          <label>
+            <input v-model="regex" type="checkbox">
+            正则
+          </label>
+          <label class="selectControl">
+            上下文
+            <select v-model.number="contextRows">
+              <option v-for="value in CONTEXT_OPTIONS" :key="value" :value="value">
+                {{ value }}
+              </option>
+            </select>
+          </label>
+          <div v-if="fileSources.length" ref="filePickerRef" class="filePickerField">
+            <span class="filePickerLabel">文件</span>
+            <div class="filePickerControl">
+              <button
+                type="button"
+                class="filePickerTrigger"
+                :class="{ open: filePickerOpen }"
+                aria-haspopup="listbox"
+                :aria-expanded="filePickerOpen"
+                @click="filePickerOpen = !filePickerOpen; filePickerSearch = ''"
               >
-              <div class="filePickerList" role="listbox" aria-label="日志文件">
-                <button
-                  type="button"
-                  class="filePickerOption"
-                  :class="{ selected: allFilesExplicitlySelected }"
-                  role="option"
-                  :aria-selected="allFilesExplicitlySelected"
-                  @click="selectFileScope('all')"
+                <span class="filePickerTriggerText" :title="selectedFileScopeTitle">
+                  {{ selectedFileScopeLabel }}
+                </span>
+                <span class="filePickerChevron" aria-hidden="true">⌄</span>
+              </button>
+              <div v-if="filePickerOpen" class="filePickerMenu">
+                <input
+                  ref="filePickerInputRef"
+                  v-model="filePickerSearch"
+                  class="filePickerSearch"
+                  placeholder="搜索文件 ID、路径、类型..."
+                  @keydown.escape="filePickerOpen = false"
                 >
-                  <span class="filePickerOptionMain">
-                    <span class="filePickerCheck" :class="{ checked: allFilesExplicitlySelected }" aria-hidden="true"></span>
-                    <span>全部文件</span>
-                  </span>
-                  <span class="filePickerOptionMeta">{{ visibleFileSourceCount }} 个来源</span>
-                </button>
-                <button
-                  v-for="file in filteredFileSources"
-                  :key="file.id"
-                  type="button"
-                  class="filePickerOption"
-                  :class="{ selected: selectedFileIdSet.has(file.id) }"
-                  role="option"
-                  :aria-selected="selectedFileIdSet.has(file.id)"
-                  @click="selectFileScope(file.id)"
-                >
-                  <span class="filePickerOptionMain">
-                    <span class="filePickerCheck" :class="{ checked: selectedFileIdSet.has(file.id) }" aria-hidden="true"></span>
-                    <span class="kindPill" :class="{ compressed: isCompressedKind(file.kind) }">{{ file.kind }}</span>
-                    <strong>{{ file.id }}</strong>
-                    <span>{{ shortPath(file.path) }}</span>
-                  </span>
-                  <span class="filePickerOptionMeta" :title="file.path">
-                    {{ sourceLabel(file) }} · {{ file.exists ? '就绪' : '缺失' }} · {{ file.path }}
-                  </span>
-                </button>
-                <div v-if="!filteredFileSources.length" class="filePickerEmpty">
-                  没有匹配 "{{ filePickerSearch }}" 的文件
+                <div class="filePickerList" role="listbox" aria-label="日志文件">
+                  <button
+                    type="button"
+                    class="filePickerOption"
+                    :class="{ selected: allFilesExplicitlySelected }"
+                    role="option"
+                    :aria-selected="allFilesExplicitlySelected"
+                    @click="selectFileScope('all')"
+                  >
+                    <span class="filePickerOptionMain">
+                      <span class="filePickerCheck" :class="{ checked: allFilesExplicitlySelected }" aria-hidden="true"></span>
+                      <span>全部文件</span>
+                    </span>
+                    <span class="filePickerOptionMeta">{{ visibleFileSourceCount }} 个来源</span>
+                  </button>
+                  <button
+                    v-for="file in filteredFileSources"
+                    :key="file.id"
+                    type="button"
+                    class="filePickerOption"
+                    :class="{ selected: selectedFileIdSet.has(file.id) }"
+                    role="option"
+                    :aria-selected="selectedFileIdSet.has(file.id)"
+                    @click="selectFileScope(file.id)"
+                  >
+                    <span class="filePickerOptionMain">
+                      <span class="filePickerCheck" :class="{ checked: selectedFileIdSet.has(file.id) }" aria-hidden="true"></span>
+                      <span class="kindPill" :class="{ compressed: isCompressedKind(file.kind) }">{{ file.kind }}</span>
+                      <strong>{{ file.id }}</strong>
+                      <span>{{ shortPath(file.path) }}</span>
+                    </span>
+                    <span class="filePickerOptionMeta" :title="file.path">
+                      {{ sourceLabel(file) }} · {{ file.exists ? '就绪' : '缺失' }} · {{ file.path }}
+                    </span>
+                  </button>
+                  <div v-if="!filteredFileSources.length" class="filePickerEmpty">
+                    没有匹配 "{{ filePickerSearch }}" 的文件
+                  </div>
                 </div>
               </div>
             </div>
           </div>
         </div>
-      </div>
 
-      <div class="statusLine">
-        <span>{{ configuredDirectories.length }} 个目录</span>
-        <span>{{ discoveredFiles.length }}{{ discoveredFilesTruncated ? '+' : '' }} 个监听文件</span>
-        <span v-if="results?.hasNext">还有更多</span>
-        <span v-if="selectedHit && selected !== null">{{ selected + 1 }} / {{ results?.hits.length }}</span>
-        <span v-if="previewMode === 'around'">{{ previewLines.length }} 行预览</span>
-        <span v-if="aroundLoading">正在加载行</span>
-        <button type="button" class="linkButton" @click="showWatchedFiles = !showWatchedFiles">
-          {{ showWatchedFiles ? '隐藏监听' : '显示监听' }}
-        </button>
-      </div>
-
-      <section v-if="showWatchedFiles" class="watchedPanel" aria-label="监听文件">
-        <div class="watchedSummary">
-          <span>{{ hotFileCount }} 个实时文件</span>
-          <span>{{ compressedFileCount }} 个压缩文件</span>
-          <span>{{ activeDirectoryCount }} 个有效目录</span>
-          <label class="tailLineSelect">
-            初始行数
-            <select v-model.number="tailInitialLines">
-              <option v-for="value in TAIL_LINE_OPTIONS" :key="value" :value="value">
-                {{ value }}
-              </option>
-            </select>
-          </label>
+        <div class="statusLine">
+          <span>{{ configuredDirectories.length }} 个目录</span>
+          <span>{{ discoveredFiles.length }}{{ discoveredFilesTruncated ? '+' : '' }} 个监听文件</span>
+          <span v-if="results?.hasNext">还有更多</span>
+          <span v-if="selectedHit && selected !== null">{{ selected + 1 }} / {{ results?.hits.length }}</span>
+          <span v-if="previewMode === 'around'">{{ previewLines.length }} 行预览</span>
+          <span v-if="aroundLoading">正在加载行</span>
+          <button type="button" class="linkButton" @click="showWatchedFiles = !showWatchedFiles">
+            {{ showWatchedFiles ? '隐藏监听' : '显示监听' }}
+          </button>
         </div>
-        <div class="watchedTable">
-          <div v-for="file in fileSources" :key="file.id" class="watchedRow">
-            <span :class="file.exists ? 'stateOk' : 'stateMissing'">{{ file.exists ? '就绪' : '缺失' }}</span>
-            <span class="kindPill" :class="{ compressed: isCompressedKind(file.kind) }">{{ file.kind }}</span>
-            <span class="watchedName">{{ file.id }}</span>
-            <span class="watchedSource">{{ sourceLabel(file) }}</span>
-            <span class="watchedPath" :title="file.path">{{ file.path }}</span>
-            <button
-              class="tailButton"
-              type="button"
-              :disabled="!file.exists || file.kind !== 'hot'"
-              @click="startTail(file)"
-            >
-              追踪
-            </button>
+
+        <section v-if="showWatchedFiles" class="watchedPanel" aria-label="监听文件">
+          <div class="watchedSummary">
+            <span>{{ hotFileCount }} 个实时文件</span>
+            <span>{{ compressedFileCount }} 个压缩文件</span>
+            <span>{{ activeDirectoryCount }} 个有效目录</span>
+            <label class="tailLineSelect">
+              初始行数
+              <select v-model.number="tailInitialLines">
+                <option v-for="value in TAIL_LINE_OPTIONS" :key="value" :value="value">
+                  {{ value }}
+                </option>
+              </select>
+            </label>
           </div>
-          <div v-if="!fileSources.length" class="watchedEmpty">暂无监听文件</div>
-        </div>
-      </section>
-
-      <div v-if="error" class="errorPanel">{{ error }}</div>
-
-      <div v-if="results" class="resultLayout resultsOnly">
-        <section ref="resultsRef" class="results">
-          <div v-if="results.hits.length" class="resultsHeader">
-            <span>{{ status }}</span>
-            <div class="resultNav">
-              <button type="button" @click="scrollResults('previous')">上一屏</button>
-              <button type="button" :disabled="loadingMore" @click="scrollResults('next')">
-                {{ loadingMore ? '加载中' : '下一屏' }}
-              </button>
-            </div>
-          </div>
-
-          <div v-if="results.hits.length">
-            <div
-              v-for="(hit, index) in results.hits"
-              :key="resultKey(hit)"
-              class="resultRow"
-              :class="{
-                active: index === selected,
-                collapsible: hit.content.length > COLLAPSIBLE_RESULT_LENGTH,
-                collapsed: hit.content.length > COLLAPSIBLE_RESULT_LENGTH && !expandedResultKeys.has(resultKey(hit)),
-              }"
-              role="button"
-              tabindex="0"
-              @pointerdown="rememberResultPointer"
-              @click="openResultFromPointer($event, index)"
-              @keydown="selectHitFromKeyboard($event, index)"
-            >
+          <div class="watchedTable">
+            <div v-for="file in fileSources" :key="file.id" class="watchedRow">
+              <span :class="file.exists ? 'stateOk' : 'stateMissing'">{{ file.exists ? '就绪' : '缺失' }}</span>
+              <span class="kindPill" :class="{ compressed: isCompressedKind(file.kind) }">{{ file.kind }}</span>
+              <span class="watchedName">{{ file.id }}</span>
+              <span class="watchedSource">{{ sourceLabel(file) }}</span>
+              <span class="watchedPath" :title="file.path">{{ file.path }}</span>
               <button
-                v-if="hit.content.length > COLLAPSIBLE_RESULT_LENGTH"
-                class="resultToggle"
+                class="tailButton"
                 type="button"
-                :aria-label="expandedResultKeys.has(resultKey(hit)) ? '收起日志行' : '展开日志行'"
-                :title="expandedResultKeys.has(resultKey(hit)) ? '收起' : '展开'"
-                @click.stop="toggleResultExpansion(hit)"
+                :disabled="!file.exists || file.kind !== 'hot'"
+                @click="startTail(file)"
               >
-                {{ expandedResultKeys.has(resultKey(hit)) ? '⌄' : '›' }}
+                追踪
               </button>
-              <span v-else class="resultToggleSpacer" aria-hidden="true" />
-              <span class="path">{{ hit.path }}</span>
-              <span class="line">:{{ hit.lineNo }}</span>
-              <code>
-                <span v-for="(part, partIndex) in lineParts(hit)" :key="partIndex">
-                  <mark v-if="part.match">{{ part.text }}</mark>
-                  <span v-else>{{ part.text }}</span>
-                </span>
-              </code>
             </div>
-          </div>
-          <div v-else class="emptyState">
-            <strong>没有结果</strong>
-            <span>换个关键词，或调整筛选条件。</span>
+            <div v-if="!fileSources.length" class="watchedEmpty">暂无监听文件</div>
           </div>
         </section>
 
-      </div>
+        <div v-if="error" class="errorPanel">{{ error }}</div>
+
+        <div v-if="results" class="resultLayout resultsOnly">
+          <section ref="resultsRef" class="results">
+            <div v-if="results.hits.length" class="resultsHeader">
+              <span>{{ status }}</span>
+              <div class="resultNav">
+                <button type="button" @click="scrollResults('previous')">上一屏</button>
+                <button type="button" :disabled="loadingMore" @click="scrollResults('next')">
+                  {{ loadingMore ? '加载中' : '下一屏' }}
+                </button>
+              </div>
+            </div>
+
+            <div v-if="displayHits.length">
+              <div
+                v-for="(row, index) in displayHits"
+                :key="row.key"
+                class="resultRow"
+                :class="[
+                  {
+                    active: index === selected,
+                    collapsible: row.hit.content.length > COLLAPSIBLE_RESULT_LENGTH,
+                    collapsed: row.hit.content.length > COLLAPSIBLE_RESULT_LENGTH && !expandedResultKeys.has(row.key),
+                  },
+                  row.level ? 'level-' + row.level : '',
+                ]"
+                role="button"
+                tabindex="0"
+                @pointerdown="rememberResultPointer"
+                @click="openResultFromPointer($event, index)"
+                @keydown="selectHitFromKeyboard($event, index)"
+              >
+                <button
+                  v-if="row.hit.content.length > COLLAPSIBLE_RESULT_LENGTH"
+                  class="resultToggle"
+                  type="button"
+                  :aria-label="expandedResultKeys.has(row.key) ? '收起日志行' : '展开日志行'"
+                  :title="expandedResultKeys.has(row.key) ? '收起' : '展开'"
+                  @click.stop="toggleResultExpansion(row.hit)"
+                >
+                  {{ expandedResultKeys.has(row.key) ? '⌄' : '›' }}
+                </button>
+                <span v-else class="resultToggleSpacer" aria-hidden="true" />
+                <span class="path">{{ row.hit.path }}</span>
+                <span class="line">:{{ row.hit.lineNo }}</span>
+                <span class="resultRowActions" @click.stop>
+                  <button
+                    v-if="row.json"
+                    type="button"
+                    class="resultJsonButton"
+                    title="查看格式化 JSON"
+                    @click="openResultJson(row)"
+                  >
+                    { } JSON
+                  </button>
+                </span>
+                <code>
+                  <LogLineContent :content="row.hit.content" :pattern="highlightRegex" />
+                </code>
+                <div v-if="row.contextLines.length" class="resultContext">
+                  <div
+                    v-for="line in row.contextLines"
+                    :key="line.lineNo"
+                    class="resultContextLine"
+                    :class="detectLogLevel(line.content) ? 'level-' + detectLogLevel(line.content) : ''"
+                  >
+                    <span class="resultContextNo">{{ line.lineNo }}</span>
+                    <code><LogLineContent :content="line.content" :pattern="highlightRegex" /></code>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div v-else class="emptyState">
+              <strong>没有结果</strong>
+              <span>换个关键词，或调整筛选条件。</span>
+            </div>
+          </section>
+        </div>
+      </template>
     </section>
 
     <footer v-if="appReady" class="appFooter">Copyright (c) 2026 future0923</footer>
@@ -787,6 +1032,7 @@ function switchTheme() {
           @expand-before="expandBefore"
           @expand-after="expandAfter"
           @expand-both="expandBoth"
+          @open-json="openJsonInspector"
         />
       </section>
     </div>
@@ -843,5 +1089,13 @@ function switchTheme() {
         </div>
       </section>
     </div>
+
+    <JsonInspectorModal
+      v-if="jsonPayload"
+      :title="jsonPayload.title"
+      :raw="jsonPayload.raw"
+      :formatted="jsonPayload.formatted"
+      @close="jsonPayload = null"
+    />
   </main>
 </template>

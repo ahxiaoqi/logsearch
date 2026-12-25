@@ -1,8 +1,17 @@
 <script setup lang="ts">
-import { highlightedParts } from '../domain/highlight'
+import { computed, onBeforeUnmount, ref } from 'vue'
+import { copyText } from '../clipboard'
+import { detectLogLevel, extractJsonSnippet, type JsonSnippet, type LogLevel } from '../domain/logFormat'
 import type { AroundResponse, ContextLine, PreviewMode, SearchHit } from '../domain/logs'
+import LogLineContent from './LogLineContent.vue'
 
-defineProps<{
+type DecoratedLine = {
+  line: ContextLine
+  level: LogLevel | null
+  json: JsonSnippet | null
+}
+
+const props = defineProps<{
   selectedHit: SearchHit
   expanded: boolean
   previewLines: ContextLine[]
@@ -21,9 +30,42 @@ const emit = defineEmits<{
   expandBefore: []
   expandAfter: []
   expandBoth: []
+  openJson: [payload: { title: string; raw: string; formatted: string }]
 }>()
 
 const EXPAND_OPTIONS = [20, 50, 100, 200]
+const copiedLineNo = ref<number | null>(null)
+let copiedTimer: number | null = null
+
+const decoratedLines = computed<DecoratedLine[]>(() => props.previewLines.map((line) => ({
+  line,
+  level: detectLogLevel(line.content),
+  json: extractJsonSnippet(line.content),
+})))
+
+async function copyLine(row: DecoratedLine) {
+  const ok = await copyText(row.line.content)
+  if (!ok) return
+  copiedLineNo.value = row.line.lineNo
+  if (copiedTimer !== null) window.clearTimeout(copiedTimer)
+  copiedTimer = window.setTimeout(() => {
+    copiedLineNo.value = null
+    copiedTimer = null
+  }, 1400)
+}
+
+function openJsonForRow(row: DecoratedLine) {
+  if (!row.json) return
+  emit('openJson', {
+    title: `${props.selectedHit.path} · 第 ${row.line.lineNo} 行`,
+    raw: row.json.raw,
+    formatted: row.json.formatted,
+  })
+}
+
+onBeforeUnmount(() => {
+  if (copiedTimer !== null) window.clearTimeout(copiedTimer)
+})
 </script>
 
 <template>
@@ -69,18 +111,32 @@ const EXPAND_OPTIONS = [20, 50, 100, 200]
   </div>
   <div class="logViewport">
     <div
-      v-for="line in previewLines"
-      :key="line.lineNo"
+      v-for="row in decoratedLines"
+      :key="row.line.lineNo"
       class="logLine"
-      :class="{ matchLine: line.lineNo === selectedHit.lineNo }"
+      :class="[{ matchLine: row.line.lineNo === selectedHit.lineNo }, row.level ? 'level-' + row.level : '']"
     >
-      <span class="lineNumber">{{ line.lineNo }}</span>
-      <code>
-        <template v-for="(part, index) in highlightedParts(line.content, highlightRegex)" :key="index">
-          <mark v-if="part.match">{{ part.text }}</mark>
-          <template v-else>{{ part.text }}</template>
-        </template>
-      </code>
+      <span class="lineNumber">{{ row.line.lineNo }}</span>
+      <code><LogLineContent :content="row.line.content" :pattern="highlightRegex" /></code>
+      <div class="rowActions logLineActions" @click.stop>
+        <button
+          v-if="row.json"
+          type="button"
+          class="rowActionButton jsonAction"
+          title="查看格式化 JSON"
+          @click="openJsonForRow(row)"
+        >
+          { } JSON
+        </button>
+        <button
+          type="button"
+          class="rowActionButton"
+          :class="{ done: copiedLineNo === row.line.lineNo }"
+          @click="copyLine(row)"
+        >
+          {{ copiedLineNo === row.line.lineNo ? '已复制' : '复制' }}
+        </button>
+      </div>
     </div>
   </div>
 </template>

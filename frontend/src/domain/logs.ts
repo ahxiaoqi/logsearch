@@ -73,6 +73,16 @@ export type TailEventPayload = {
   lines: TailLine[]
 }
 
+export type TailSnapshotResponse = {
+  fileId: string
+  path: string
+  offset: number
+  nextLineNo: number
+  totalLines: number
+  matchedLines: number
+  lines: TailLine[]
+}
+
 export type PreviewMode = 'search' | 'around'
 export type LoadDirection = 'before' | 'after' | 'both'
 
